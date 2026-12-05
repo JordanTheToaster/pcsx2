@@ -49,6 +49,7 @@ public:
 		bool vk_khr_synchronization2 : 1;
 		bool vk_ext_attachment_feedback_loop_layout : 1;
 		bool vk_ext_fragment_shader_interlock : 1;
+		bool vk_amd_shader_early_and_late_fragment_tests : 1;
 	};
 
 	// Global state accessors
