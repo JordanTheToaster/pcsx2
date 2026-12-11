@@ -60,12 +60,13 @@ bool D3D12StreamBuffer::Create(u32 size, bool gpu_backed_buffer)
 	{
 		allocationDesc.HeapType = D3D12_HEAP_TYPE_DEFAULT;
 
+		// Created in COMMON, so it can be implicitly promoted to COPY_DEST for the FlushMemory() copies.
 		if (GSDevice12::GetInstance()->UseEnhancedBarriers())
 			hr = GSDevice12::GetInstance()->GetAllocator()->CreateResource3(&allocationDesc, &resource_desc.desc1,
 				D3D12_BARRIER_LAYOUT_UNDEFINED, nullptr, 0, nullptr, allocation.put(), IID_PPV_ARGS(buffer.put()));
 		else
 			hr = GSDevice12::GetInstance()->GetAllocator()->CreateResource(&allocationDesc, &resource_desc.desc,
-				D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, allocation.put(), IID_PPV_ARGS(buffer.put()));
+				D3D12_RESOURCE_STATE_COMMON, nullptr, allocation.put(), IID_PPV_ARGS(buffer.put()));
 		pxAssertMsg(SUCCEEDED(hr), "Allocate buffer");
 		if (FAILED(hr))
 			return false;
@@ -159,8 +160,9 @@ void D3D12StreamBuffer::CommitMemory(u32 final_num_bytes)
 
 void D3D12StreamBuffer::FlushMemory()
 {
-	if (m_buffer_default &&
-		m_current_space != m_size)
+	// Nothing written since the last flush? Less than a whole buffer can be written between flushes
+	// (ReserveMemory() forces a submit first), so equal offsets always mean nothing new.
+	if (m_buffer_default && m_current_copy_offset != m_current_offset)
 	{
 		if (m_current_copy_offset < m_current_offset)
 		{

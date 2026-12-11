@@ -233,7 +233,7 @@ private:
 
 	ComPtr<ID3D12Fence> m_fence;
 	HANDLE m_fence_event = {};
-	u32 m_current_fence_value = 0;
+	u64 m_current_fence_value = 0;
 	u64 m_completed_fence_value = 0;
 
 	std::array<CommandListResources, NUM_COMMAND_LISTS> m_command_lists;
@@ -378,6 +378,7 @@ public:
 private:
 	ComPtr<IDXGIFactory5> m_dxgi_factory;
 	ComPtr<IDXGISwapChain1> m_swap_chain;
+	ComPtr<IDXGISwapChain3> m_swap_chain3; ///< For GetCurrentBackBufferIndex(), may be null.
 	std::vector<std::unique_ptr<GSTexture12>> m_swap_chain_buffers;
 	u32 m_current_swap_chain_buffer = 0;
 
@@ -485,7 +486,8 @@ private:
 	ComPtr<ID3DBlob> GetUtilityVertexShader(const std::string& source, const char* entry_point);
 	ComPtr<ID3DBlob> GetUtilityPixelShader(const std::string& source, const char* entry_point);
 
-	void FeedbackBarrier(const GSTexture12* texture);
+	/// Feedback loop barrier for the RT and/or depth-as-RT (either may be null), batched into one call.
+	void FeedbackBarrier(const GSTexture12* rt, const GSTexture12* ds);
 
 	bool CheckFeatures(const u32& vendor_id);
 	bool CreateNullTexture();
@@ -589,7 +591,7 @@ public:
 	void PSSetSampler(GSHWDrawConfig::SamplerSelector sel);
 	void PSSetROVs(GSTexture* rt, GSTexture* ds, bool write_rt, bool write_ds);
 
-	void OMSetRenderTargets(GSTexture* rt, GSTexture* ds, GSTexture* ds_as_rt, const GSVector4i& scissor,
+	void OMSetRenderTargets(GSTexture* rt, GSTexture* ds_as_rt, GSTexture* ds, const GSVector4i& scissor,
 		bool depth_read = false, const GSVector2i& viewport_size = {});
 
 	void SetVSConstantBuffer(const GSHWDrawConfig::VSConstantBuffer& cb);
@@ -743,6 +745,14 @@ private:
 
 	RootSignature m_current_root_signature = RootSignature::Undefined;
 	const ID3D12PipelineState* m_current_pipeline = nullptr;
+
+	// Utility push constants are root arguments, so they're lost whenever the root signature is rebound
+	// (e.g. after a command list is submitted mid-draw). Keep a copy so they can be re-applied.
+	std::array<u32, CONVERT_PUSH_CONSTANTS_SIZE / sizeof(u32)> m_utility_push_constants{};
+	u32 m_utility_push_constants_count = 0;
+
+	// Whether the current render pass accesses stencil, so a restarted pass keeps it.
+	bool m_render_pass_uses_stencil = false;
 
 	std::unique_ptr<GSTexture12> m_null_texture;
 

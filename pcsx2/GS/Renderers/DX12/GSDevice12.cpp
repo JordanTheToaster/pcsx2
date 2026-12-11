@@ -13,6 +13,7 @@
 #include "ShaderCacheVersion.h"
 
 #include "common/Console.h"
+#include "common/MD5Digest.h"
 #include "common/BitUtils.h"
 #include "common/Error.h"
 #include "common/HostSys.h"
@@ -25,6 +26,7 @@
 #include "imgui.h"
 
 #include <sstream>
+#include <cstdlib>
 #include <limits>
 
 #ifdef ENABLE_OGL_DEBUG
@@ -129,6 +131,14 @@ GSDevice12::ComPtr<ID3D12RootSignature> GSDevice12::CreateRootSignature(const D3
 		Console.Error("D3D12: CreateRootSignature() failed: %08X", hr);
 		return {};
 	}
+
+	// Tag the root signature with a hash of its contents, so the pipeline cache can tell pipelines apart
+	// which only differ by root signature.
+	MD5Digest digest;
+	digest.Update(blob->GetBufferPointer(), static_cast<u32>(blob->GetBufferSize()));
+	u8 hash[16];
+	digest.Final(hash);
+	rs->SetPrivateData(D3D12ShaderCache::ROOT_SIGNATURE_HASH_GUID, sizeof(hash), hash);
 
 	return rs;
 }
@@ -319,7 +329,14 @@ bool GSDevice12::CreateDevice(u32& vendor_id)
 		if (SUCCEEDED(hr))
 		{
 			debug12->EnableDebugLayer();
-			debug12->SetEnableGPUBasedValidation(true);
+
+			// GPU-based validation makes the GPU many times slower, so only enable it on request.
+			const char* gbv = std::getenv("PCSX2_D3D12_GPU_VALIDATION");
+			if (gbv && gbv[0] == '1')
+			{
+				Console.WriteLn("D3D12: Enabling GPU-based validation.");
+				debug12->SetEnableGPUBasedValidation(true);
+			}
 		}
 		else
 		{
@@ -579,7 +596,7 @@ const D3D12CommandList& GSDevice12::GetInitCommandList()
 		[[maybe_unused]] HRESULT hr = res.command_allocators[0]->Reset();
 		pxAssertMsg(SUCCEEDED(hr), "Reset init command allocator failed");
 
-		res.command_lists[0].list4->Reset(res.command_allocators[0].get(), nullptr);
+		hr = res.command_lists[0].list4->Reset(res.command_allocators[0].get(), nullptr);
 		pxAssertMsg(SUCCEEDED(hr), "Reset init command list failed");
 		res.init_command_list_used = true;
 	}
@@ -718,31 +735,33 @@ void GSDevice12::DestroyPendingResources(CommandListResources& cmdlist)
 
 void GSDevice12::WaitForFence(u64 fence, bool spin)
 {
-	if (m_completed_fence_value >= fence)
-		return;
-
-	if (spin)
+	if (m_completed_fence_value < fence)
 	{
-		u64 value;
-		while ((value = m_fence->GetCompletedValue()) < fence)
-			ShortSpin();
-		m_completed_fence_value = value;
-	}
-	else
-	{
-		// Try non-blocking check.
-		m_completed_fence_value = m_fence->GetCompletedValue();
-		if (m_completed_fence_value < fence)
+		if (spin)
 		{
-			// Fall back to event.
-			HRESULT hr = m_fence->SetEventOnCompletion(fence, m_fence_event);
-			pxAssertRel(SUCCEEDED(hr), "Set fence event on completion");
-			WaitForSingleObject(m_fence_event, INFINITE);
+			u64 value;
+			while ((value = m_fence->GetCompletedValue()) < fence)
+				ShortSpin();
+			m_completed_fence_value = value;
+		}
+		else
+		{
+			// Try non-blocking check.
 			m_completed_fence_value = m_fence->GetCompletedValue();
+			if (m_completed_fence_value < fence)
+			{
+				// Fall back to event.
+				HRESULT hr = m_fence->SetEventOnCompletion(fence, m_fence_event);
+				pxAssertRel(SUCCEEDED(hr), "Set fence event on completion");
+				WaitForSingleObject(m_fence_event, INFINITE);
+				m_completed_fence_value = m_fence->GetCompletedValue();
+			}
 		}
 	}
 
 	// Release resources for as many command lists which have completed.
+	// Done even when no wait was needed, otherwise lists already known to be complete keep their resources
+	// until the next real wait.
 	u32 index = (m_current_command_list + 1) % NUM_COMMAND_LISTS;
 	for (u32 i = 0; i < NUM_COMMAND_LISTS; i++)
 	{
@@ -1206,6 +1225,9 @@ bool GSDevice12::CreateSwapChain()
 		}
 	}
 
+	// Flip model swap chains choose the back buffer, so track it rather than counting presents.
+	m_swap_chain3 = m_swap_chain.try_query<IDXGISwapChain3>();
+
 	// MWA needs to be called on the correct factory.
 	wil::com_ptr_nothrow<IDXGIFactory> swap_chain_factory;
 	hr = m_swap_chain->GetParent(IID_PPV_ARGS(swap_chain_factory.put()));
@@ -1286,7 +1308,7 @@ bool GSDevice12::CreateSwapChainRTV()
 		}
 	}
 
-	m_current_swap_chain_buffer = 0;
+	m_current_swap_chain_buffer = m_swap_chain3 ? m_swap_chain3->GetCurrentBackBufferIndex() : 0;
 	return true;
 }
 
@@ -1310,6 +1332,7 @@ void GSDevice12::DestroySwapChain()
 	if (SUCCEEDED(m_swap_chain->GetFullscreenState(&is_fullscreen, nullptr)) && is_fullscreen)
 		m_swap_chain->SetFullscreenState(FALSE, nullptr);
 
+	m_swap_chain3.reset();
 	m_swap_chain.reset();
 	m_is_exclusive_fullscreen = false;
 }
@@ -1389,8 +1412,10 @@ void GSDevice12::ResizeWindow(u32 new_window_width, u32 new_window_height, float
 
 	DestroySwapChainRTVs();
 
-	HRESULT hr = m_swap_chain->ResizeBuffers(
-		0, 0, 0, DXGI_FORMAT_UNKNOWN, m_using_allow_tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0);
+	// Flags must match the ones the swap chain was created with.
+	const UINT flags = (m_using_allow_tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0) |
+	                   (m_is_exclusive_fullscreen ? DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH : 0);
+	HRESULT hr = m_swap_chain->ResizeBuffers(0, 0, 0, DXGI_FORMAT_UNKNOWN, flags);
 	if (FAILED(hr))
 		Console.Error("D3D12: ResizeBuffers() failed: 0x%08X", hr);
 
@@ -1438,6 +1463,8 @@ GSDevice::PresentResult GSDevice12::BeginPresent(bool frame_skip)
 		res.command_lists[1].list4->EndQuery(m_pipeline_statistics_query_heap.get(), D3D12_QUERY_TYPE_PIPELINE_STATISTICS, m_current_command_list);
 	}
 
+	if (m_swap_chain3)
+		m_current_swap_chain_buffer = m_swap_chain3->GetCurrentBackBufferIndex();
 	GSTexture12* swap_chain_buf = m_swap_chain_buffers[m_current_swap_chain_buffer].get();
 
 	const D3D12CommandList& cmdlist = GetCommandList();
@@ -1472,7 +1499,13 @@ void GSDevice12::EndPresent()
 
 	const UINT sync_interval = static_cast<UINT>(m_vsync_mode == GSVSyncMode::FIFO);
 	const UINT flags = (m_vsync_mode == GSVSyncMode::Disabled && m_using_allow_tearing) ? DXGI_PRESENT_ALLOW_TEARING : 0;
-	m_swap_chain->Present(sync_interval, flags);
+	const HRESULT hr = m_swap_chain->Present(sync_interval, flags);
+	if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET)
+	{
+		Console.Error("D3D12: Present() failed with %08X, device removed reason %08X", static_cast<unsigned>(hr),
+			static_cast<unsigned>(m_device->GetDeviceRemovedReason()));
+		m_device_lost = true;
+	}
 
 	InvalidateCachedState();
 }
@@ -2508,7 +2541,21 @@ void GSDevice12::RenderImGui()
 		SetVertexBuffer(m_vertex_stream_buffer.GetGPUPointer(), m_vertex_stream_buffer.GetSize(), sizeof(ImDrawVert));
 
 		static_assert(sizeof(ImDrawIdx) == sizeof(u16));
-		IASetIndexBuffer(cmd_list->IdxBuffer.Data, cmd_list->IdxBuffer.Size);
+		{
+			// Not IASetIndexBuffer(), it can submit the command list, and we can't resume the present pass.
+			const u32 size = sizeof(ImDrawIdx) * static_cast<u32>(cmd_list->IdxBuffer.Size);
+			if (!m_index_stream_buffer.ReserveMemory(size, sizeof(ImDrawIdx)))
+			{
+				Console.Warning("D3D12: Skipping ImGui draw because of no index buffer space");
+				return;
+			}
+
+			m_index.start = m_index_stream_buffer.GetCurrentOffset() / sizeof(ImDrawIdx);
+			m_index.count = cmd_list->IdxBuffer.Size;
+			std::memcpy(m_index_stream_buffer.GetCurrentHostPointer(), cmd_list->IdxBuffer.Data, size);
+			m_index_stream_buffer.CommitMemory(size);
+			SetIndexBuffer(m_index_stream_buffer.GetGPUPointer(), m_index_stream_buffer.GetSize(), DXGI_FORMAT_R16_UINT);
+		}
 
 		for (int cmd_i = 0; cmd_i < cmd_list->CmdBuffer.Size; cmd_i++)
 		{
@@ -3248,6 +3295,11 @@ void GSDevice12::DestroyResources()
 
 	m_shader_cache.Close();
 
+	// Release anything still waiting on a command list. The GPU is idle by now, and the descriptors must go
+	// back to their heaps before those are destroyed.
+	for (CommandListResources& res : m_command_lists)
+		DestroyPendingResources(res);
+
 	m_timestamp_query_buffer.reset();
 	m_timestamp_query_allocation.reset();
 	m_pipeline_statistics_query_buffer.reset();
@@ -3573,6 +3625,7 @@ void GSDevice12::ExecuteCommandListAndRestartRenderPass(bool wait_for_completion
 	Console.Warning("D3D12: Executing command buffer due to '%s'", reason);
 
 	const bool was_in_render_pass = InRenderPass();
+	const bool restart_stencil = was_in_render_pass && m_render_pass_uses_stencil;
 	EndRenderPass();
 	ExecuteCommandList(GetWaitType(wait_for_completion, GSConfig.HWSpinCPUForReadbacks));
 	InvalidateCachedState();
@@ -3591,7 +3644,11 @@ void GSDevice12::ExecuteCommandListAndRestartRenderPass(bool wait_for_completion
 			m_current_depth_target ? D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_PRESERVE :
 									 D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_NO_ACCESS,
 			m_current_depth_target ? D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_PRESERVE :
-									 D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_NO_ACCESS);
+									 D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_NO_ACCESS,
+			restart_stencil ? D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_PRESERVE :
+							  D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_NO_ACCESS,
+			restart_stencil ? D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_PRESERVE :
+							  D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_NO_ACCESS);
 	}
 }
 
@@ -3822,8 +3879,16 @@ void GSDevice12::SetUtilityTexture(GSTexture* dtex, const D3D12DescriptorHandle&
 
 void GSDevice12::SetUtilityPushConstants(const void* data, u32 size)
 {
+	pxAssert(size <= sizeof(m_utility_push_constants));
+	size = std::min<u32>(size, sizeof(m_utility_push_constants));
+
+	// Keep a copy, so ApplyUtilityState() can re-apply them if the root signature gets rebound.
+	m_utility_push_constants = {};
+	std::memcpy(m_utility_push_constants.data(), data, size);
+	m_utility_push_constants_count = (size + 3) / sizeof(u32);
+
 	GetCommandList().list4->SetGraphicsRoot32BitConstants(
-		UTILITY_ROOT_SIGNATURE_PARAM_PUSH_CONSTANTS, (size + 3) / sizeof(u32), data, 0);
+		UTILITY_ROOT_SIGNATURE_PARAM_PUSH_CONSTANTS, m_utility_push_constants_count, m_utility_push_constants.data(), 0);
 }
 
 void GSDevice12::UnbindTexture(GSTexture12* tex)
@@ -3867,7 +3932,7 @@ void GSDevice12::UnbindTexture(GSTexture12* tex)
 	if (m_current_depth_render_target == tex)
 	{
 		EndRenderPass();
-		m_current_render_target = nullptr;
+		m_current_depth_render_target = nullptr;
 	}
 	if (m_current_depth_target == tex)
 	{
@@ -3903,14 +3968,25 @@ void GSDevice12::RenderTextureMipmap(
 	m_device.get()->CreateShaderResourceView(texture->GetResource(), &srv_desc, srv_handle);
 
 	// We need to set the descriptors up manually, because we're not going through GSTexture.
-	if (!GetTextureGroupDescriptors(&m_utility_texture_gpu, &srv_handle, 1))
-		ExecuteCommandList(false);
-	if (m_utility_sampler_cpu != m_linear_sampler_cpu)
+	// Both have to come from the same command list's heaps, so after a submit, allocate both again.
+	D3D12DescriptorHandle texture_gpu, sampler_gpu;
+	if (!GetTextureGroupDescriptors(&texture_gpu, &srv_handle, 1) ||
+		!GetSamplerAllocator().LookupSingle(&sampler_gpu, m_linear_sampler_cpu))
 	{
-		m_dirty_flags |= DIRTY_FLAG_SAMPLERS_DESCRIPTOR_TABLE;
-		if (!GetSamplerAllocator().LookupSingle(&m_utility_sampler_gpu, m_linear_sampler_cpu))
-			ExecuteCommandList(false);
+		ExecuteCommandList(false);
+		if (!GetTextureGroupDescriptors(&texture_gpu, &srv_handle, 1) ||
+			!GetSamplerAllocator().LookupSingle(&sampler_gpu, m_linear_sampler_cpu))
+		{
+			pxFailRel("Failed to allocate descriptors for mipmap generation");
+		}
 	}
+
+	// The temporary SRV doesn't belong to a texture, so make sure the next SetUtilityTexture() rebinds.
+	m_utility_texture_gpu = texture_gpu;
+	m_utility_texture_cpu.Clear();
+	m_utility_sampler_gpu = sampler_gpu;
+	m_utility_sampler_cpu = m_linear_sampler_cpu;
+	m_dirty_flags |= DIRTY_FLAG_TEXTURES_DESCRIPTOR_TABLE | DIRTY_FLAG_SAMPLERS_DESCRIPTOR_TABLE;
 
 	// *now* we don't have to worry about running out of anything.
 	const D3D12CommandList& cmdlist = GetCommandList();
@@ -3973,6 +4049,7 @@ void GSDevice12::BeginRenderPass(D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE color_b
 	// we're setting the RT here.
 	m_dirty_flags &= ~DIRTY_FLAG_RENDER_TARGET;
 	m_in_render_pass = true;
+	m_render_pass_uses_stencil = (m_current_depth_target && stencil_begin != D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_NO_ACCESS);
 
 	if (stencil_end == D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_DISCARD)
 		GL_INS("D3D12: BeginRenderPass() end stencil is DISCARDED.");
@@ -4299,6 +4376,13 @@ bool GSDevice12::ApplyUtilityState(bool already_execed)
 		m_current_root_signature = RootSignature::Utility;
 		flags |= DIRTY_FLAG_TEXTURES_DESCRIPTOR_TABLE | DIRTY_FLAG_SAMPLERS_DESCRIPTOR_TABLE | DIRTY_FLAG_PIPELINE;
 		cmdlist->SetGraphicsRootSignature(m_utility_root_signature.get());
+
+		// Rebinding the root signature dropped the push constants (e.g. after a mid-draw submit), restore them.
+		if (m_utility_push_constants_count > 0)
+		{
+			cmdlist->SetGraphicsRoot32BitConstants(UTILITY_ROOT_SIGNATURE_PARAM_PUSH_CONSTANTS,
+				m_utility_push_constants_count, m_utility_push_constants.data(), 0);
+		}
 	}
 
 	if (flags & DIRTY_FLAG_TEXTURES_DESCRIPTOR_TABLE)
@@ -4446,32 +4530,53 @@ GSTexture12* GSDevice12::SetupPrimitiveTrackingDATE(GSHWDrawConfig& config, Pipe
 	return image;
 }
 
-void GSDevice12::FeedbackBarrier(const GSTexture12* texture)
+void GSDevice12::FeedbackBarrier(const GSTexture12* rt, const GSTexture12* ds)
 {
+	if (!rt && !ds)
+		return;
+
+	// The DX12 spec notes "You may not read from, or consume, a write that occurred within the same render pass".
+	// The only exception being the implicit reads for render target blending or depth testing.
+	// Thus, in addition to a barrier, we need to end the render pass. With enhanced barriers and tier 0 render
+	// passes (emulated with OMSetRenderTargets) there is no real pass to end, unless the driver reorders barriers.
+	if (!m_enhanced_barriers || m_render_pass_tier != D3D12_RENDER_PASS_TIER_0 || m_rp_reorders_barriers)
+		EndRenderPass();
+
+	const std::array<const GSTexture12*, 2> textures = {rt, ds};
 	if (m_enhanced_barriers)
 	{
-		if (m_rp_reorders_barriers)
-			EndRenderPass();
-
 		// Enhanced barriers allows for single resource feedback.
 		const D3D12_BARRIER_SYNC sync = D3D12_BARRIER_SYNC_RENDER_TARGET | D3D12_BARRIER_SYNC_PIXEL_SHADING;
 		const D3D12_BARRIER_ACCESS access = D3D12_BARRIER_ACCESS_RENDER_TARGET | D3D12_BARRIER_ACCESS_SHADER_RESOURCE;
-		const D3D12_TEXTURE_BARRIER barrier = {sync, sync, access, access, D3D12_BARRIER_LAYOUT_COMMON, D3D12_BARRIER_LAYOUT_COMMON,
-			texture->GetResource(), {D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, 0, 0, 0, 0, 0}, D3D12_TEXTURE_BARRIER_FLAG_NONE};
-		const D3D12_BARRIER_GROUP group = {.Type = D3D12_BARRIER_TYPE_TEXTURE, .NumBarriers = 1, .pTextureBarriers = &barrier};
+		std::array<D3D12_TEXTURE_BARRIER, 2> barriers;
+		u32 num_barriers = 0;
+		for (const GSTexture12* texture : textures)
+		{
+			if (texture)
+			{
+				barriers[num_barriers++] = {sync, sync, access, access, D3D12_BARRIER_LAYOUT_COMMON, D3D12_BARRIER_LAYOUT_COMMON,
+					texture->GetResource(), {D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, 0, 0, 0, 0, 0}, D3D12_TEXTURE_BARRIER_FLAG_NONE};
+			}
+		}
+		const D3D12_BARRIER_GROUP group = {.Type = D3D12_BARRIER_TYPE_TEXTURE, .NumBarriers = num_barriers, .pTextureBarriers = barriers.data()};
 		GetCommandList().list7->Barrier(1, &group);
 	}
 	else
 	{
-		// The DX12 spec notes "You may not read from, or consume, a write that occurred within the same render pass".
-		// The only exception being the implicit reads for render target blending or depth testing.
-		// Thus, in addition to a barrier, we need to end the render pass.
-		EndRenderPass();
 		// Specify null for the after resource as both resources are used after the barrier.
 		// While this may also be true before the barrier, we only write using the main resource.
-		D3D12_RESOURCE_BARRIER barrier = {D3D12_RESOURCE_BARRIER_TYPE_ALIASING, D3D12_RESOURCE_BARRIER_FLAG_NONE};
-		barrier.Aliasing = {texture->GetResource(), nullptr};
-		GetCommandList().list4->ResourceBarrier(1, &barrier);
+		std::array<D3D12_RESOURCE_BARRIER, 2> barriers;
+		u32 num_barriers = 0;
+		for (const GSTexture12* texture : textures)
+		{
+			if (texture)
+			{
+				D3D12_RESOURCE_BARRIER& barrier = barriers[num_barriers++];
+				barrier = {D3D12_RESOURCE_BARRIER_TYPE_ALIASING, D3D12_RESOURCE_BARRIER_FLAG_NONE};
+				barrier.Aliasing = {texture->GetResource(), nullptr};
+			}
+		}
+		GetCommandList().list4->ResourceBarrier(num_barriers, barriers.data());
 	}
 }
 
@@ -4484,7 +4589,6 @@ void GSDevice12::RenderHW(GSHWDrawConfig& config)
 	GSTexture12* draw_ds_rov = config.ps.HasDepthROV() ? static_cast<GSTexture12*>(config.ds) : nullptr;
 	GSTexture12* draw_rt_clone = nullptr;
 
-	// Align the render area to 128x128, hopefully avoiding render pass restarts for small render area changes (e.g. Ratchet and Clank).
 	const GSVector2i rtsize(config.rt ? config.rt->GetSize() : config.ds->GetSize());
 
 	PipelineSelector& pipe = m_pipeline_selector;
@@ -4701,8 +4805,14 @@ void GSDevice12::RenderHW(GSHWDrawConfig& config)
 	PSSetROVs(draw_rt_rov, draw_ds_rov, config.ps.HasColorOutput(), config.ps.HasDepthROVWrite());
 
 	// For depth testing and sampling, use a read only dsv, otherwise use a write dsv
-	OMSetRenderTargets(draw_rt, draw_ds_as_rt, draw_ds, config.scissor,
-		config.tex && (config.tex == draw_ds || config.ps.IsFeedbackLoopDepth()) && !config.depth.zwe && !config.ps.HasDepthROV(),
+	const bool depth_read = config.tex && (config.tex == draw_ds || config.ps.IsFeedbackLoopDepth()) &&
+	                        !config.depth.zwe && !config.ps.HasDepthROV();
+
+	// A read only dsv can't be cleared by the render pass, and the clear has to land before the depth is sampled.
+	if (depth_read && draw_ds && draw_ds->GetState() == GSTexture::State::Cleared)
+		draw_ds->CommitClear();
+
+	OMSetRenderTargets(draw_rt, draw_ds_as_rt, draw_ds, config.scissor, depth_read,
 		config.rt ? config.rt->GetSize() : config.ds->GetSize());
 
 	// DX12 equivalent of vkCmdClearAttachments for StencilOne
@@ -4731,8 +4841,9 @@ void GSDevice12::RenderHW(GSHWDrawConfig& config)
 			draw_ds ? (stencil_DATE ? D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_PRESERVE :
 									  D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_DISCARD) :
 					  D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_NO_ACCESS,
-			draw_ds ? ((stencil_DATE && need_barrier) ? D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_PRESERVE :
-														D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_DISCARD) :
+			// Preserve the DATE stencil, the pass may be ended mid-draw (barriers, or a command list submit).
+			draw_ds ? (stencil_DATE ? D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_PRESERVE :
+									  D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_DISCARD) :
 					  D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_NO_ACCESS,
 			clear_color, draw_ds ? draw_ds->GetClearDepth() : 0.0f, 1);
 	}
@@ -4878,10 +4989,7 @@ void GSDevice12::SendHWDraw(const PipelineSelector& pipe, const GSHWDrawConfig& 
 			{
 				const u32 count = config.drawlist->at(n) * indices_per_prim;
 
-				if (feedback_rt)
-					FeedbackBarrier(draw_rt);
-				if (feedback_depth)
-					FeedbackBarrier(draw_ds);
+				FeedbackBarrier(feedback_rt ? draw_rt : nullptr, feedback_depth ? draw_ds : nullptr);
 
 				if (BindDrawPipeline(pipe))
 					Draw(config, p, count);
@@ -4895,10 +5003,7 @@ void GSDevice12::SendHWDraw(const PipelineSelector& pipe, const GSHWDrawConfig& 
 		{
 			g_perfmon.Put(GSPerfMon::Barriers, n_barriers);
 
-			if (feedback_rt)
-				FeedbackBarrier(draw_rt);
-			if (feedback_depth)
-				FeedbackBarrier(draw_ds);
+			FeedbackBarrier(feedback_rt ? draw_rt : nullptr, feedback_depth ? draw_ds : nullptr);
 		}
 	}
 

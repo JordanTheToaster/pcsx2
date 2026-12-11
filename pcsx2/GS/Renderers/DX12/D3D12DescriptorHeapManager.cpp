@@ -34,16 +34,20 @@ bool D3D12DescriptorHeapManager::Create(
 	for (BitSetType& bs : m_free_slots)
 		bs.flip();
 
+	// The last group may extend past the end of the heap, never hand those slots out.
+	if (const u32 tail = num_descriptors % BITSET_SIZE; tail != 0)
+	{
+		for (u32 i = tail; i < BITSET_SIZE; i++)
+			m_free_slots.back()[i] = false;
+	}
+
 	return true;
 }
 
 void D3D12DescriptorHeapManager::Destroy()
 {
 #ifdef PCSX2_DEVBUILD
-	for (BitSetType& bs : m_free_slots)
-	{
-		pxAssertMsg(bs.all(), "Not all descriptors were freed");
-	}
+	pxAssertMsg(GetAllocatedDescriptors() == 0, "Not all descriptors were freed");
 #endif
 
 	m_shader_visible = false;
@@ -104,14 +108,11 @@ void D3D12DescriptorHeapManager::Free(D3D12DescriptorHandle* handle)
 
 u32 D3D12DescriptorHeapManager::GetAllocatedDescriptors()
 {
-	u32 ret = 0;
+	u32 free_count = 0;
+	for (const BitSetType& bs : m_free_slots)
+		free_count += static_cast<u32>(bs.count());
 
-	for (u32 group = 0; group < m_free_slots.size(); group++)
-	{
-		BitSetType& bs = m_free_slots[group];
-		ret += BITSET_SIZE - bs.count();
-	}
-	return ret;
+	return m_num_descriptors - free_count;
 }
 
 D3D12DescriptorAllocator::D3D12DescriptorAllocator() = default;

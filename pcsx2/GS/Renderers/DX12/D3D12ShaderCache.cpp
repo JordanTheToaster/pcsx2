@@ -175,8 +175,8 @@ bool D3D12ShaderCache::CreateNew(
 	if (!blob_file)
 	{
 		Console.Error("Failed to open blob file '%s' for writing", blob_filename.c_str());
-		std::fclose(blob_file);
-		blob_file = nullptr;
+		std::fclose(index_file);
+		index_file = nullptr;
 		FileSystem::DeleteFilePath(index_filename.c_str());
 		return false;
 	}
@@ -322,10 +322,24 @@ D3D12ShaderCache::CacheIndexKey D3D12ShaderCache::GetShaderCacheKey(
 	return key;
 }
 
+// Root signatures are tagged with a hash of their contents on creation (see GSDevice12::CreateRootSignature()).
+static void HashRootSignature(MD5Digest& digest, ID3D12RootSignature* rs)
+{
+	if (!rs)
+		return;
+
+	u8 hash[16];
+	UINT size = sizeof(hash);
+	if (SUCCEEDED(rs->GetPrivateData(D3D12ShaderCache::ROOT_SIGNATURE_HASH_GUID, &size, hash)) && size == sizeof(hash))
+		digest.Update(hash, sizeof(hash));
+}
+
 D3D12ShaderCache::CacheIndexKey D3D12ShaderCache::GetPipelineCacheKey(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& gpdesc)
 {
 	MD5Digest digest;
 	u32 length = sizeof(D3D12_GRAPHICS_PIPELINE_STATE_DESC);
+
+	HashRootSignature(digest, gpdesc.pRootSignature);
 
 	if (gpdesc.VS.BytecodeLength > 0)
 	{
@@ -379,6 +393,8 @@ D3D12ShaderCache::CacheIndexKey D3D12ShaderCache::GetPipelineCacheKey(const D3D1
 {
 	MD5Digest digest;
 	u32 length = sizeof(D3D12_GRAPHICS_PIPELINE_STATE_DESC);
+
+	HashRootSignature(digest, gpdesc.pRootSignature);
 
 	if (gpdesc.CS.BytecodeLength > 0)
 	{

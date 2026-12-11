@@ -30,6 +30,10 @@ public:
 		ComputePipeline,
 	};
 
+	/// Private data GUID on root signatures, holding an MD5 of their serialized contents (part of pipeline cache keys).
+	static constexpr GUID ROOT_SIGNATURE_HASH_GUID = {
+		0x6f3c1a52, 0x9b0e, 0x4d7a, {0x8e, 0x21, 0x5c, 0x47, 0xa9, 0x13, 0xd6, 0x02}};
+
 	D3D12ShaderCache();
 	~D3D12ShaderCache();
 

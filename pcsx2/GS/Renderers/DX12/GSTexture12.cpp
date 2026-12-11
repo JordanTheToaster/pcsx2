@@ -350,6 +350,11 @@ std::unique_ptr<GSTexture12> GSTexture12::Create(Usage usage, Format format, int
 	{
 		if (IsRenderTarget(usage))
 			dev->GetRTVHeapManager().Free(&write_descriptor);
+		if (IsDepthStencil(usage))
+		{
+			dev->GetDSVHeapManager().Free(&ro_dsv_descriptor);
+			dev->GetDSVHeapManager().Free(&write_descriptor);
+		}
 		dev->GetDescriptorHeapManager().Free(&srv_descriptor);
 		return {};
 	}
@@ -633,20 +638,26 @@ bool GSTexture12::Update(const GSVector4i& r, const void* data, int pitch, int l
 	const D3D12CommandList& cmdlist = GetCommandBufferForUpdate();
 	GL_PUSH("GSTexture12::Update({%d,%d} %dx%d Lvl:%u", r.x, r.y, r.width(), r.height(), layer);
 
+	// if we're an rt and have been cleared, and the full rect isn't being uploaded, do the clear.
+	// This has to happen before the transition to copy dest, since the clear needs the render target state.
+	if (IsRenderTarget())
+	{
+		if (!r.eq(GSVector4i(0, 0, m_size.x, m_size.y)))
+		{
+			if (m_state == State::Cleared)
+				CommitClear(cmdlist);
+		}
+		else
+		{
+			m_state = State::Dirty;
+		}
+	}
+
 	// first time the texture is used? don't leave it undefined
 	if (m_resource_state == GSTexture12::ResourceState::Undefined)
 		TransitionToState(cmdlist, GSTexture12::ResourceState::CopyDst);
 	else if (m_resource_state != GSTexture12::ResourceState::CopyDst)
 		TransitionSubresourceToState(cmdlist, layer, m_resource_state, GSTexture12::ResourceState::CopyDst);
-
-	// if we're an rt and have been cleared, and the full rect isn't being uploaded, do the clear
-	if (IsRenderTarget())
-	{
-		if (!r.eq(GSVector4i(0, 0, m_size.x, m_size.y)))
-			CommitClear(cmdlist);
-		else
-			m_state = State::Dirty;
-	}
 
 	D3D12_TEXTURE_COPY_LOCATION dstloc;
 	dstloc.pResource = m_resource.get();
@@ -712,20 +723,26 @@ void GSTexture12::Unmap()
 	GL_PUSH("GSTexture12::Update({%d,%d} %dx%d Lvl:%u", m_map_area.x, m_map_area.y, m_map_area.width(),
 		m_map_area.height(), m_map_level);
 
+	// if we're an rt and have been cleared, and the full rect isn't being uploaded, do the clear.
+	// This has to happen before the transition to copy dest, since the clear needs the render target state.
+	if (IsRenderTarget())
+	{
+		if (!m_map_area.eq(GSVector4i(0, 0, m_size.x, m_size.y)))
+		{
+			if (m_state == State::Cleared)
+				CommitClear(cmdlist);
+		}
+		else
+		{
+			m_state = State::Dirty;
+		}
+	}
+
 	// first time the texture is used? don't leave it undefined
 	if (m_resource_state == ResourceState::Undefined)
 		TransitionToState(cmdlist, ResourceState::CopyDst);
 	else if (m_resource_state != ResourceState::CopyDst)
 		TransitionSubresourceToState(cmdlist, m_map_level, m_resource_state, ResourceState::CopyDst);
-
-	// if we're an rt and have been cleared, and the full rect isn't being uploaded, do the clear
-	if (IsRenderTarget())
-	{
-		if (!m_map_area.eq(GSVector4i(0, 0, m_size.x, m_size.y)))
-			CommitClear(cmdlist);
-		else
-			m_state = State::Dirty;
-	}
 
 	D3D12_TEXTURE_COPY_LOCATION srcloc;
 	srcloc.pResource = buffer.GetBuffer();
@@ -1245,15 +1262,18 @@ void GSDownloadTexture12::CopyFromTexture(
 	dstloc.pResource = m_buffer.get();
 	dstloc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
 	dstloc.PlacedFootprint.Offset = copy_offset;
-	dstloc.PlacedFootprint.Footprint.Format = tex12->GetDXGIFormat();
+	// Depth/stencil copies are per plane, so the footprint needs the depth plane's format.
+	dstloc.PlacedFootprint.Footprint.Format = tex12->IsDepthStencil() ? DXGI_FORMAT_R32_TYPELESS : tex12->GetDXGIFormat();
 	dstloc.PlacedFootprint.Footprint.Width = drc.width();
 	dstloc.PlacedFootprint.Footprint.Height = drc.height();
 	dstloc.PlacedFootprint.Footprint.Depth = 1;
 	dstloc.PlacedFootprint.Footprint.RowPitch = m_current_pitch;
 
+	// Depth/stencil (including read only depth) can only be transitioned as a whole.
 	const GSTexture12::ResourceState old_layout = tex12->GetResourceState();
+	const u32 transition_level = tex12->IsDepthStencil() ? D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES : src_level;
 	if (old_layout != GSTexture12::ResourceState::CopySrc)
-		tex12->TransitionSubresourceToState(cmdlist, src_level, old_layout, GSTexture12::ResourceState::CopySrc);
+		tex12->TransitionSubresourceToState(cmdlist, transition_level, old_layout, GSTexture12::ResourceState::CopySrc);
 
 	// TODO: Rules for depth buffers here?
 	const D3D12_BOX srcbox{static_cast<UINT>(src.left), static_cast<UINT>(src.top), 0u, static_cast<UINT>(src.right),
@@ -1261,7 +1281,7 @@ void GSDownloadTexture12::CopyFromTexture(
 	cmdlist.list4->CopyTextureRegion(&dstloc, 0, 0, 0, &srcloc, &srcbox);
 
 	if (old_layout != GSTexture12::ResourceState::CopySrc)
-		tex12->TransitionSubresourceToState(cmdlist, src_level, GSTexture12::ResourceState::CopySrc, old_layout);
+		tex12->TransitionSubresourceToState(cmdlist, transition_level, GSTexture12::ResourceState::CopySrc, old_layout);
 
 	m_copy_fence_value = GSDevice12::GetInstance()->GetCurrentFenceValue();
 	m_needs_flush = true;
