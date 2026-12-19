@@ -24,7 +24,7 @@ QT=6.12.1
 QTAPNG=1.3.0
 
 FREETYPE=2.14.3
-SDLMINOR=3.4.22
+SDLMINOR=3.5.2
 SDL=SDL3-$SDLMINOR
 HARFBUZZ=14.2.0
 ZSTD=1.5.7
@@ -70,7 +70,7 @@ cd837bb9fd631e20439a04eaa0c2f252f19ad92fdf5adf10229d0fbc2fab2d53  qtbase-everywh
 f1d3be3489f758efe1a8f12118a212febbe611aa670af32e0159fa3c1feab2a6  QtApng-$QTAPNG.tar.gz
 
 36bc4f1cc413335368ee656c42afca65c5a3987e8768cc28cf11ba775e785a5f  freetype-$FREETYPE.tar.xz
-60311d7eb782ba4db8dcf29c01c25e04071973a464a31dd96016dcdbe3ec9427  $SDL.tar.gz
+344e93814dc2cb5b64af5f7e5c239e6e20330c088f921a1813bb863ac4c43350  $SDL.tar.gz
 c652d5d94971031654ab3989891a490a895d3e3f2b71171c62692b28e94b1b93  harfbuzz-$HARFBUZZ.tar.gz
 eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3  zstd-$ZSTD.tar.gz
 537512904744b35e232912055ccf8ec66d768639ff3abe5788d90d792ec5f48b  lz4-$LZ4.tar.gz
@@ -95,7 +95,7 @@ if ! shasum -sa 256 --check SHASUMS 2> /dev/null; then
 	curl -L \
 		-O "https://sourceforge.net/projects/freetype/files/freetype2/$FREETYPE/freetype-$FREETYPE.tar.xz" \
 		-O "https://github.com/harfbuzz/harfbuzz/archive/$HARFBUZZ/harfbuzz-$HARFBUZZ.tar.gz" \
-		-O "https://github.com/libsdl-org/SDL/releases/download/release-$SDLMINOR/$SDL.tar.gz" \
+		-O "https://github.com/libsdl-org/SDL/releases/download/preview-$SDLMINOR/$SDL.tar.gz" \
 		-O "https://github.com/facebook/zstd/releases/download/v$ZSTD/zstd-$ZSTD.tar.gz" \
 		-O "https://github.com/lz4/lz4/releases/download/v$LZ4/lz4-$LZ4.tar.gz" \
 		-O "https://downloads.sourceforge.net/project/libpng/libpng16/$LIBPNG/libpng-$LIBPNG.tar.xz" \
